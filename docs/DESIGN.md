@@ -365,3 +365,35 @@ Two choices for `settle`'s output — pick per product needs:
 
 ---
 
+## 9. Decisions (locked for v1)
+
+1. **Reveal target?** **Yes** — `settle` also reveals `sum` so clients can show
+   `target = 2*sum / (3*num_players)`. (Cheap: one extra revealed `u64`.)
+2. **MAX_PLAYERS** = **10**.
+3. **Pick range enforcement** — **in the circuit**: a pick outside `1..=100` is treated as
+   ineligible to win (cannot be the winner), though it still occupies a slot.
+4. **Platform fee** — **constants**: `PLATFORM_FEE_BPS` + `PLATFORM_TREASURY` in the program.
+5. **Average basis** — duplicates' picks **count** toward the average. ✔
+6. **Settle authorization** — **anyone** may call `settle_game` once the game is `Full`.
+7. **No eligible winner** — **refund** all players (`Refundable`). No re-roll in v1.
+
+---
+
+## 10. Build / test workflow
+
+- Circuits compile via the Arcium toolchain into `build/*.arcis` (+ `client_types.json`, used to fix
+  ciphertext offsets/sizes).
+- Program builds with `arcium build` / `anchor build`.
+- Tests (`tests/tercio.ts`) follow the example clients: `getMXEPublicKey` → x25519 keypair →
+  `RescueCipher(sharedSecret)` → `cipher.encrypt([pick], nonce)` → call ix with ciphertext + pubkey +
+  nonce → `awaitComputationFinalization` → assert events.
+- Localnet config already present (`Arcium.toml`, `Anchor.toml`).
+
+---
+
+## 11. Future (v2+)
+
+- `invite_code` for private games (hash stored on-chain; join requires preimage).
+- Multi-round games (re-pick on no-winner instead of refund).
+- Configurable platform fee & treasury via a governance/config PDA.
+- Leaderboards / player stats.
