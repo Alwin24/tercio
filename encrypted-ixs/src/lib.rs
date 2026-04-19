@@ -19,6 +19,14 @@ mod circuits {
         pick: u8,
     }
 
+    // Settle result. found == false means nobody was eligible (all picks were
+    // duplicated or out of range). sum lets the client recompute the target.
+    pub struct WinnerResult {
+        winner_slot: u8,
+        found: bool,
+        sum: u64,
+    }
+
     // Start a new game with empty encrypted state.
     #[instruction]
     pub fn init_picks() -> Enc<Mxe, Picks> {
@@ -46,5 +54,64 @@ mod circuits {
         state.count += 1;
 
         state_ctxt.owner.from_arcis(state)
+    }
+
+    // Pick the winner: closest to the target 2/3 of the average. We only reveal
+    // the slot, a found flag, and the sum — individual picks stay secret.
+    // To stay in integers we minimise |3*n*pick_i - 2*sum| over eligible players.
+    #[instruction]
+    pub fn settle(state_ctxt: Enc<Mxe, Picks>) -> WinnerResult {
+        let s = state_ctxt.to_arcis();
+        let n = s.count;
+
+        // Sum of active picks (empty slots are 0, contribute nothing).
+        let mut sum: u64 = 0;
+        for i in 0..MAX_PLAYERS {
+            let active = (i as u8) < n;
+            sum += if active { s.picks[i] as u64 } else { 0u64 };
+        }
+
+        // Distances are bounded by 3 * MAX_PLAYERS * 100 = 3000, so any value
+        // larger than that is a safe "infinity" sentinel.
+        let mut best_idx: u8 = 0;
+        let mut best_dist: u64 = 1_000_000;
+        let mut found: bool = false;
+
+        for i in 0..MAX_PLAYERS {
+            let active_i = (i as u8) < n;
+            let in_range = (s.picks[i] >= 1) & (s.picks[i] <= 100);
+
+            // Uniqueness: count active picks equal to picks[i] (includes self).
+            let mut dup_count: u8 = 0;
+            for j in 0..MAX_PLAYERS {
+                let active_j = (j as u8) < n;
+                let same = active_i & active_j & (s.picks[i] == s.picks[j]);
+                dup_count += if same { 1u8 } else { 0u8 };
+            }
+            let unique = dup_count == 1;
+            let eligible = active_i & in_range & unique;
+
+            // |3*n*pick_i - 2*sum|
+            let scaled = 3u64 * (n as u64) * (s.picks[i] as u64);
+            let two_sum = 2u64 * sum;
+            let dist = if scaled > two_sum {
+                scaled - two_sum
+            } else {
+                two_sum - scaled
+            };
+
+            // Strict `<` keeps the lowest index on ties (earliest joiner wins).
+            let better = eligible & (dist < best_dist);
+            best_idx = if better { i as u8 } else { best_idx };
+            best_dist = if better { dist } else { best_dist };
+            found = found | eligible;
+        }
+
+        WinnerResult {
+            winner_slot: best_idx,
+            found,
+            sum,
+        }
+        .reveal()
     }
 }
