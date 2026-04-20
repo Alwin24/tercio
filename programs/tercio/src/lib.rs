@@ -131,6 +131,263 @@ pub mod tercio {
         Ok(())
     }
 
+    // Join the game: stake the entry fee and submit an encrypted pick.
+    pub fn player_pick(
+        ctx: Context<PlayerPick>,
+        computation_offset: u64,
+        enc_pick: [u8; 32],
+        player_pubkey: [u8; 32],
+        nonce: u128,
+    ) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+
+        {
+            let game = &ctx.accounts.game;
+            require!(game.status == GameStatus::Open, ErrorCode::GameNotOpen);
+            require!(!game.in_flight, ErrorCode::ComputationInFlight);
+            require!(now < game.deadline, ErrorCode::GameExpired);
+            require!(game.joined < game.num_players, ErrorCode::GameFull);
+        }
+
+        // Hold the entry fee in the game PDA until settle/refund.
+        let entry_fee = ctx.accounts.game.entry_fee;
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.player.to_account_info(),
+                    to: ctx.accounts.game.to_account_info(),
+                },
+            ),
+            entry_fee,
+        )?;
+
+        let slot = ctx.accounts.game.joined;
+        let game = &mut ctx.accounts.game;
+        game.players[slot as usize] = ctx.accounts.player.key();
+        game.joined += 1;
+        game.pot += entry_fee;
+        game.in_flight = true;
+
+        let record = &mut ctx.accounts.player_record;
+        record.bump = ctx.bumps.player_record;
+        record.slot = slot;
+        record.claimed = false;
+
+        ctx.accounts.sign_pda_account.bump = ctx.bumps.sign_pda_account;
+
+        let state_nonce = game.enc_nonce;
+        let game_key = game.key();
+        let args = ArgBuilder::new()
+            .x25519_pubkey(player_pubkey)
+            .plaintext_u128(nonce)
+            .encrypted_u8(enc_pick)
+            .plaintext_u128(state_nonce)
+            .account(game_key, ENC_PICKS_OFFSET, ENC_PICKS_LEN)
+            .build();
+
+        queue_computation(
+            ctx.accounts,
+            computation_offset,
+            args,
+            vec![AddPickCallback::callback_ix(
+                computation_offset,
+                &ctx.accounts.mxe_account,
+                &[CallbackAccount {
+                    pubkey: game_key,
+                    is_writable: true,
+                }],
+            )?],
+            1,
+            0,
+        )?;
+
+        Ok(())
+    }
+
+    #[arcium_callback(encrypted_ix = "add_pick")]
+    pub fn add_pick_callback(
+        ctx: Context<AddPickCallback>,
+        output: SignedComputationOutputs<AddPickOutput>,
+    ) -> Result<()> {
+        let o = match output.verify_output(
+            &ctx.accounts.cluster_account,
+            &ctx.accounts.computation_account,
+        ) {
+            Ok(AddPickOutput { field_0 }) => field_0,
+            Err(_) => return Err(ErrorCode::AbortedComputation.into()),
+        };
+
+        let game = &mut ctx.accounts.game;
+        game.enc_picks = o.ciphertexts;
+        game.enc_nonce = o.nonce;
+        game.in_flight = false;
+        if game.joined == game.num_players {
+            game.status = GameStatus::Full;
+        }
+
+        emit!(PickSubmitted {
+            game: game.key(),
+            joined: game.joined,
+            num_players: game.num_players,
+        });
+
+        Ok(())
+    }
+
+    // Run the winner computation over the encrypted picks. Anyone can call this.
+    pub fn settle_game(ctx: Context<SettleGame>, computation_offset: u64) -> Result<()> {
+        {
+            let game = &ctx.accounts.game;
+            require!(game.status == GameStatus::Full, ErrorCode::GameNotFull);
+            require!(!game.in_flight, ErrorCode::ComputationInFlight);
+        }
+
+        let game = &mut ctx.accounts.game;
+        game.status = GameStatus::Settling;
+        ctx.accounts.sign_pda_account.bump = ctx.bumps.sign_pda_account;
+
+        let state_nonce = game.enc_nonce;
+        let game_key = game.key();
+        let args = ArgBuilder::new()
+            .plaintext_u128(state_nonce)
+            .account(game_key, ENC_PICKS_OFFSET, ENC_PICKS_LEN)
+            .build();
+
+        queue_computation(
+            ctx.accounts,
+            computation_offset,
+            args,
+            vec![SettleCallback::callback_ix(
+                computation_offset,
+                &ctx.accounts.mxe_account,
+                &[CallbackAccount {
+                    pubkey: game_key,
+                    is_writable: true,
+                }],
+            )?],
+            1,
+            0,
+        )?;
+
+        Ok(())
+    }
+
+    #[arcium_callback(encrypted_ix = "settle")]
+    pub fn settle_callback(
+        ctx: Context<SettleCallback>,
+        output: SignedComputationOutputs<SettleOutput>,
+    ) -> Result<()> {
+        let result = match output.verify_output(
+            &ctx.accounts.cluster_account,
+            &ctx.accounts.computation_account,
+        ) {
+            Ok(SettleOutput { field_0 }) => field_0,
+            Err(_) => return Err(ErrorCode::AbortedComputation.into()),
+        };
+
+        let winner_slot = result.field_0;
+        let found = result.field_1;
+        let sum = result.field_2;
+
+        let game = &mut ctx.accounts.game;
+        game.sum = sum;
+        if found {
+            game.winner_slot = winner_slot;
+            game.has_winner = true;
+            game.status = GameStatus::Settled;
+            emit!(GameSettled {
+                game: game.key(),
+                winner: game.players[winner_slot as usize],
+                winner_slot,
+                sum,
+            });
+        } else {
+            // No eligible player left, so let everyone refund.
+            game.has_winner = false;
+            game.status = GameStatus::Refundable;
+            emit!(GameNoWinner {
+                game: game.key(),
+                sum,
+            });
+        }
+
+        Ok(())
+    }
+
+    // Winner takes the pot, minus the platform fee.
+    pub fn claim_reward(ctx: Context<ClaimReward>) -> Result<()> {
+        let game = &ctx.accounts.game;
+        require!(game.status == GameStatus::Settled, ErrorCode::NotSettled);
+        require!(game.has_winner, ErrorCode::NoWinner);
+        require!(
+            ctx.accounts.player_record.slot == game.winner_slot,
+            ErrorCode::NotWinner
+        );
+        require!(
+            ctx.accounts.winner.key() == game.players[game.winner_slot as usize],
+            ErrorCode::NotWinner
+        );
+        require!(!ctx.accounts.player_record.claimed, ErrorCode::AlreadyClaimed);
+
+        let pot = game.pot;
+        let fee = pot.saturating_mul(PLATFORM_FEE_BPS) / 10_000;
+        let payout = pot - fee;
+
+        **ctx.accounts.game.to_account_info().try_borrow_mut_lamports()? -= pot;
+        **ctx.accounts.winner.to_account_info().try_borrow_mut_lamports()? += payout;
+        **ctx.accounts.treasury.to_account_info().try_borrow_mut_lamports()? += fee;
+
+        let game = &mut ctx.accounts.game;
+        game.pot = 0;
+        ctx.accounts.player_record.claimed = true;
+
+        emit!(RewardClaimed {
+            game: game.key(),
+            winner: ctx.accounts.winner.key(),
+            payout,
+            fee,
+        });
+
+        Ok(())
+    }
+
+    // Refund a player's entry fee when the game never completed.
+    pub fn withdraw(ctx: Context<Withdraw>) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+
+        {
+            let game = &mut ctx.accounts.game;
+            // An unfilled game past its deadline becomes refundable on first touch.
+            if game.status == GameStatus::Open && now >= game.deadline {
+                game.status = GameStatus::Refundable;
+            }
+            require!(
+                game.status == GameStatus::Refundable,
+                ErrorCode::NotRefundable
+            );
+        }
+
+        require!(!ctx.accounts.player_record.claimed, ErrorCode::AlreadyClaimed);
+
+        let refund = ctx.accounts.game.entry_fee;
+        require!(ctx.accounts.game.pot >= refund, ErrorCode::InsufficientPot);
+
+        **ctx.accounts.game.to_account_info().try_borrow_mut_lamports()? -= refund;
+        **ctx.accounts.player.to_account_info().try_borrow_mut_lamports()? += refund;
+
+        let game = &mut ctx.accounts.game;
+        game.pot -= refund;
+        ctx.accounts.player_record.claimed = true;
+
+        emit!(Refunded {
+            game: game.key(),
+            player: ctx.accounts.player.key(),
+            amount: refund,
+        });
+
+        Ok(())
+    }
 }
 
 #[account]
@@ -259,6 +516,211 @@ pub struct InitInitPicksCompDef<'info> {
     pub lut_program: UncheckedAccount<'info>,
     pub arcium_program: Program<'info, Arcium>,
     pub system_program: Program<'info, System>,
+}
+
+// ----- player_pick / add_pick -----
+
+#[queue_computation_accounts("add_pick", player)]
+#[derive(Accounts)]
+#[instruction(computation_offset: u64)]
+pub struct PlayerPick<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(mut)]
+    pub game: Box<Account<'info, Game>>,
+    #[account(
+        init,
+        payer = player,
+        space = 8 + PlayerRecord::INIT_SPACE,
+        seeds = [PLAYER_SEED, game.key().as_ref(), player.key().as_ref()],
+        bump,
+    )]
+    pub player_record: Box<Account<'info, PlayerRecord>>,
+    #[account(
+        init_if_needed,
+        space = 9,
+        payer = player,
+        seeds = [&SIGN_PDA_SEED],
+        bump,
+        address = derive_sign_pda!(),
+    )]
+    pub sign_pda_account: Account<'info, ArciumSignerAccount>,
+    #[account(address = derive_mxe_pda!())]
+    pub mxe_account: Box<Account<'info, MXEAccount>>,
+    #[account(mut, address = derive_mempool_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    /// CHECK: mempool_account, checked by the arcium program.
+    pub mempool_account: UncheckedAccount<'info>,
+    #[account(mut, address = derive_execpool_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    /// CHECK: executing_pool, checked by the arcium program.
+    pub executing_pool: UncheckedAccount<'info>,
+    #[account(mut, address = derive_comp_pda!(computation_offset, mxe_account, ErrorCode::ClusterNotSet))]
+    /// CHECK: computation_account, checked by the arcium program.
+    pub computation_account: UncheckedAccount<'info>,
+    #[account(address = derive_comp_def_pda!(COMP_DEF_OFFSET_ADD_PICK))]
+    pub comp_def_account: Box<Account<'info, ComputationDefinitionAccount>>,
+    #[account(mut, address = derive_cluster_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    pub cluster_account: Box<Account<'info, Cluster>>,
+    #[account(mut, address = ARCIUM_FEE_POOL_ACCOUNT_ADDRESS)]
+    pub pool_account: Account<'info, FeePool>,
+    #[account(mut, address = ARCIUM_CLOCK_ACCOUNT_ADDRESS)]
+    pub clock_account: Account<'info, ClockAccount>,
+    pub system_program: Program<'info, System>,
+    pub arcium_program: Program<'info, Arcium>,
+}
+
+#[callback_accounts("add_pick")]
+#[derive(Accounts)]
+pub struct AddPickCallback<'info> {
+    pub arcium_program: Program<'info, Arcium>,
+    #[account(address = derive_comp_def_pda!(COMP_DEF_OFFSET_ADD_PICK))]
+    pub comp_def_account: Account<'info, ComputationDefinitionAccount>,
+    #[account(address = derive_mxe_pda!())]
+    pub mxe_account: Account<'info, MXEAccount>,
+    /// CHECK: computation_account, checked by arcium program via constraints.
+    pub computation_account: UncheckedAccount<'info>,
+    #[account(address = derive_cluster_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    pub cluster_account: Account<'info, Cluster>,
+    #[account(address = ::anchor_lang::solana_program::sysvar::instructions::ID)]
+    /// CHECK: instructions_sysvar, checked by the account constraint.
+    pub instructions_sysvar: AccountInfo<'info>,
+    #[account(mut)]
+    pub game: Box<Account<'info, Game>>,
+}
+
+#[init_computation_definition_accounts("add_pick", payer)]
+#[derive(Accounts)]
+pub struct InitAddPickCompDef<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(mut, address = derive_mxe_pda!())]
+    pub mxe_account: Box<Account<'info, MXEAccount>>,
+    #[account(mut)]
+    /// CHECK: comp_def_account, checked by arcium program.
+    pub comp_def_account: UncheckedAccount<'info>,
+    #[account(mut, address = derive_mxe_lut_pda!(mxe_account.lut_offset_slot))]
+    /// CHECK: address_lookup_table, checked by arcium program.
+    pub address_lookup_table: UncheckedAccount<'info>,
+    #[account(address = LUT_PROGRAM_ID)]
+    /// CHECK: lut_program is the Address Lookup Table program.
+    pub lut_program: UncheckedAccount<'info>,
+    pub arcium_program: Program<'info, Arcium>,
+    pub system_program: Program<'info, System>,
+}
+
+// ----- settle_game / settle -----
+
+#[queue_computation_accounts("settle", payer)]
+#[derive(Accounts)]
+#[instruction(computation_offset: u64)]
+pub struct SettleGame<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(mut)]
+    pub game: Box<Account<'info, Game>>,
+    #[account(
+        init_if_needed,
+        space = 9,
+        payer = payer,
+        seeds = [&SIGN_PDA_SEED],
+        bump,
+        address = derive_sign_pda!(),
+    )]
+    pub sign_pda_account: Account<'info, ArciumSignerAccount>,
+    #[account(address = derive_mxe_pda!())]
+    pub mxe_account: Box<Account<'info, MXEAccount>>,
+    #[account(mut, address = derive_mempool_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    /// CHECK: mempool_account, checked by the arcium program.
+    pub mempool_account: UncheckedAccount<'info>,
+    #[account(mut, address = derive_execpool_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    /// CHECK: executing_pool, checked by the arcium program.
+    pub executing_pool: UncheckedAccount<'info>,
+    #[account(mut, address = derive_comp_pda!(computation_offset, mxe_account, ErrorCode::ClusterNotSet))]
+    /// CHECK: computation_account, checked by the arcium program.
+    pub computation_account: UncheckedAccount<'info>,
+    #[account(address = derive_comp_def_pda!(COMP_DEF_OFFSET_SETTLE))]
+    pub comp_def_account: Box<Account<'info, ComputationDefinitionAccount>>,
+    #[account(mut, address = derive_cluster_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    pub cluster_account: Box<Account<'info, Cluster>>,
+    #[account(mut, address = ARCIUM_FEE_POOL_ACCOUNT_ADDRESS)]
+    pub pool_account: Account<'info, FeePool>,
+    #[account(mut, address = ARCIUM_CLOCK_ACCOUNT_ADDRESS)]
+    pub clock_account: Account<'info, ClockAccount>,
+    pub system_program: Program<'info, System>,
+    pub arcium_program: Program<'info, Arcium>,
+}
+
+#[callback_accounts("settle")]
+#[derive(Accounts)]
+pub struct SettleCallback<'info> {
+    pub arcium_program: Program<'info, Arcium>,
+    #[account(address = derive_comp_def_pda!(COMP_DEF_OFFSET_SETTLE))]
+    pub comp_def_account: Account<'info, ComputationDefinitionAccount>,
+    #[account(address = derive_mxe_pda!())]
+    pub mxe_account: Account<'info, MXEAccount>,
+    /// CHECK: computation_account, checked by arcium program via constraints.
+    pub computation_account: UncheckedAccount<'info>,
+    #[account(address = derive_cluster_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    pub cluster_account: Account<'info, Cluster>,
+    #[account(address = ::anchor_lang::solana_program::sysvar::instructions::ID)]
+    /// CHECK: instructions_sysvar, checked by the account constraint.
+    pub instructions_sysvar: AccountInfo<'info>,
+    #[account(mut)]
+    pub game: Box<Account<'info, Game>>,
+}
+
+#[init_computation_definition_accounts("settle", payer)]
+#[derive(Accounts)]
+pub struct InitSettleCompDef<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(mut, address = derive_mxe_pda!())]
+    pub mxe_account: Box<Account<'info, MXEAccount>>,
+    #[account(mut)]
+    /// CHECK: comp_def_account, checked by arcium program.
+    pub comp_def_account: UncheckedAccount<'info>,
+    #[account(mut, address = derive_mxe_lut_pda!(mxe_account.lut_offset_slot))]
+    /// CHECK: address_lookup_table, checked by arcium program.
+    pub address_lookup_table: UncheckedAccount<'info>,
+    #[account(address = LUT_PROGRAM_ID)]
+    /// CHECK: lut_program is the Address Lookup Table program.
+    pub lut_program: UncheckedAccount<'info>,
+    pub arcium_program: Program<'info, Arcium>,
+    pub system_program: Program<'info, System>,
+}
+
+// ----- claim_reward -----
+
+#[derive(Accounts)]
+pub struct ClaimReward<'info> {
+    #[account(mut)]
+    pub winner: Signer<'info>,
+    #[account(mut)]
+    pub game: Box<Account<'info, Game>>,
+    #[account(
+        mut,
+        seeds = [PLAYER_SEED, game.key().as_ref(), winner.key().as_ref()],
+        bump = player_record.bump,
+    )]
+    pub player_record: Box<Account<'info, PlayerRecord>>,
+    #[account(mut, address = PLATFORM_TREASURY)]
+    /// CHECK: platform treasury, pinned to a constant address.
+    pub treasury: UncheckedAccount<'info>,
+}
+
+// ----- withdraw -----
+
+#[derive(Accounts)]
+pub struct Withdraw<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(mut)]
+    pub game: Box<Account<'info, Game>>,
+    #[account(
+        mut,
+        seeds = [PLAYER_SEED, game.key().as_ref(), player.key().as_ref()],
+        bump = player_record.bump,
+    )]
+    pub player_record: Box<Account<'info, PlayerRecord>>,
 }
 
 // Events & errors
